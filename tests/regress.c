@@ -987,6 +987,82 @@ static int chk_live_bend(char *msg, uint32_t n)
     return !bad;
 }
 
+/* Record real panel gestures through the transport, then replay the stored
+ * pattern through the sequencer. Verify outgoing SLIDE on a TIE, fallback
+ * notes, note-off, and continuous pitch/voice identity in either direction. */
+static int chk_record_bend(char *msg, uint32_t n)
+{
+    track_t *t = &trk[0];
+    voice_t *v = &t->v[0];
+    kr_glide_state_t *g = &kr_glide[0][0];
+    uint32_t dir, bad = 0;
+    host_tracks_init();
+    host_preset(t, 0, 0);
+    song.g[G_BPM] = 120;
+    t->p[P_VOICE] = V_LEGATO;
+    t->p[P_GLIDE] = 127;
+    t->p[P_GLMODE] = 0;                            /* RATE, deliberately slow */
+    t->p[P_AMODE] = t->p[P_PRIO] = t->p[P_QUANT] = t->p[P_CHRD] = t->p[P_TRANS] = 0;
+    t->p[P_SUS] = 127;
+    t->p[P_SLEN] = 16;
+    t->p[P_SDIV] = 2;
+    t->p[P_SQNT] = 1;
+    song.sel = song.grid = 0;
+    song.octave = 0;
+    song.rec = 1;
+    transport_req = 1;
+    for (dir = 0; dir < 2; ++dir) {
+        uint32_t i = 1u + 8u * dir, a = 1u << dir, b = 1u << (1u - dir);
+        uint32_t from = 53u + dir, to = 54u - dir, age;
+        rec_run_to(t, i, 10);
+        fm1_in.notes = a;
+        blk();
+        age = v->age;
+        rec_run_to(t, i + 2u, 10);
+        fm1_in.notes = a | b;
+        blk();
+        bad += !v->gate || v->age != age || v->note != to;
+        rec_run_to(t, i + 4u, 10);
+        fm1_in.notes = a;                         /* no note-on, yet must write from */
+        blk();
+        bad += !v->gate || v->age != age || v->note != from;
+        rec_run_to(t, i + 5u, 80);
+        fm1_in.notes = 0;
+        blk();
+        bad += v->gate || t->rh_n;
+        bad += !rec_step_is(t, i, ST_NOTE, 1, from);
+        bad += !rec_step_is(t, i + 1u, ST_TIE, 0, 0) || !(t->step[i + 1u].flags & SF_SLIDE);
+        bad += !rec_step_is(t, i + 2u, ST_NOTE, 1, to);
+        bad += !rec_step_is(t, i + 3u, ST_TIE, 0, 0) || !(t->step[i + 3u].flags & SF_SLIDE);
+        bad += !rec_step_is(t, i + 4u, ST_NOTE, 1, from);
+        bad += !rec_step_is(t, i + 5u, ST_TIE, 0, 0) || (t->step[i + 5u].flags & SF_SLIDE);
+        bad += !rec_step_is(t, i + 6u, ST_REST, 0, 0);
+    }
+    seq_stop();
+    song.rec = 0;
+    transport_req = 1;
+    for (dir = 0; dir < 2; ++dir) {
+        uint32_t i = 1u + 8u * dir, from = 53u + dir, to = 54u - dir, age;
+        int32_t start = (int32_t)from * 16 * 65536, dest = (int32_t)to * 16 * 65536, mid;
+        rec_run_to(t, i, 10);
+        age = v->age;
+        bad += !v->gate || v->note != from || g->pos != start;
+        rec_run_to(t, i + 3u, 10);
+        mid = g->pos;
+        bad += !v->gate || v->age != age || v->note != to;
+        bad += dir ? !(mid < start && mid > dest) : !(mid > start && mid < dest);
+        rec_run_to(t, i + 4u, 20);
+        bad += !v->gate || v->age != age || v->note != from || !g->remaining;
+        rec_run_to(t, i + 5u, 20);
+        bad += !v->gate || v->age != age || v->note != from;
+        rec_run_to(t, i + 6u, 10);
+        bad += v->gate;
+    }
+    seq_stop();
+    snprintf(msg, n, "record and replay F3/F#3 bends and key-up returns, both directions: %u failures", bad);
+    return !bad;
+}
+
 /* the VOICE engine's cap: 8 keys in POLY and in UNISON (alone: the budget does not limit it) */
 static int chk_voice_cap(char *msg, uint32_t n)
 {
@@ -1228,6 +1304,7 @@ int main(int argc, char **argv)
     add(J_CHECK, "voices: LEGATO keeps its note")->check = chk_keep_legato;
     add(J_CHECK, "sequencer: 10 s fractional glide in both directions")->check = chk_slow_seq_glide;
     add(J_CHECK, "keyboard: bidirectional legato bend and release")->check = chk_live_bend;
+    add(J_CHECK, "recording: bidirectional panel bends and playback")->check = chk_record_bend;
     add(J_CHECK, "voices: UNISON keeps its note")->check = chk_keep_unison;
     add(J_CHECK, "voices: VOICE engine cap")->check = chk_voice_cap;
     add(J_CHECK, "routing: no hanging notes")->check = chk_hang;
