@@ -806,9 +806,33 @@ static __attribute__((noinline)) void kb_lat(uint32_t k)
 }
 #endif
 
+/* A panel scan gives a snapshot, not the order of simultaneous edges.
+ * In fingered portamento, interpret a one-key swap as connected in either
+ * direction. Only reorder a plain, sounding LEG/LAST note with glide enabled;
+ * leave chords, arp, recording, layers, other tracks and poly/mono untouched.
+ * The rare edge path stays out of the interrupt's hot loop. */
+static __attribute__((noinline)) uint32_t kb_glide_defer(uint32_t cur, uint32_t ch)
+{
+    uint32_t up = ch & ~cur, down = ch & cur, k;
+    track_t *t = &trk[song.sel];
+    if (!up || (up & (up - 1u)) || !down || (down & (down - 1u)) || up > down)
+        return 27u;                                 /* only the release-first direction */
+    if (trk_vmode(t) != V_LEGATO || !t->p[P_GLIDE] || t->p[P_PRIO] ||
+        t->p[P_AMODE] || t->p[P_CHRD] || t->p[P_MUTE] ||
+        cin_left || rec_on(t) || t->nmono != 1u || !t->v[0].gate)
+        return 27u;
+    for (k = 0; k < 27u; ++k)
+        if (up & (1u << k))
+            break;
+    if (k == 27u || (kb_layer & up) || kb_trk[k] != song.sel ||
+        kb_chn[k] != 1u || kb_chord[k][0] != t->mono_note)
+        return 27u;
+    return k;
+}
+
 static void keyboard_block(void)
 {
-    uint32_t cur = fm1_in.notes, ch, k;
+    uint32_t cur = fm1_in.notes, ch, k, defer = 27u;
     uint32_t lay, fx, mute;
     ch = cur ^ kb_prev;                          /* keys also sound while entering steps */
     if (perf_remap)
@@ -825,6 +849,11 @@ static void keyboard_block(void)
     lay = (fm1_in.buttons & kb_mask) || kb_lock;  /* (#83: kb_lock, a layer locked open with no button held) */
     fx = (fm1_in.buttons & perf_mask) || (kb_lock & 2u);
     mute = song.grid == 2u ? ~0u : song.grid == 3u ? SONG_KEYS : 0u;   /* the keys that never sound here */
+    if (!lay && !song.grid && !kb_asleep && (ch & cur) && (ch & ~cur)) {
+        defer = kb_glide_defer(cur, ch);
+        if (defer < 27u)
+            ch &= ~(1u << defer);
+    }
     for (k = 0; k < 27u; k++) {
         if (!((ch >> k) & 1u))
             continue;
@@ -864,6 +893,8 @@ static void keyboard_block(void)
             key_off(k, &trk[kb_trk[k] % NTRK]);
         }
     }
+    if (defer < 27u)
+        key_off(defer, &trk[kb_trk[defer]]);
     kb_prev = cur;
 }
 
