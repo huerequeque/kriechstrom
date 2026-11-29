@@ -914,6 +914,79 @@ static int chk_slow_seq_glide(char *msg, uint32_t n)
     return !bad;
 }
 
+/* Live panel edges, not synthetic MIDI events: hold, bend, reverse on key-up,
+ * then swap keys within one scan in each direction. Test the original RATE
+ * and TIME laws without adding a control or changing saved state. */
+static int chk_live_bend(char *msg, uint32_t n)
+{
+    track_t *t = &trk[0];
+    voice_t *v = &t->v[0];
+    kr_glide_state_t *g = &kr_glide[0][0];
+    const uint32_t base_ticks = kr_glide_time_ticks(100000u, FS, CTL);
+    uint32_t bad = 0, mode, dir, k, age;
+    host_tracks_init();
+    host_preset(t, 0, 0);
+    t->p[P_VOICE] = V_LEGATO;
+    t->p[P_GLIDE] = 127;
+    t->p[P_AMODE] = t->p[P_PRIO] = t->p[P_QUANT] = t->p[P_CHRD] = t->p[P_TRANS] = 0;
+    t->p[P_SUS] = 127;
+    song.sel = song.grid = 0;
+    song.octave = 0;
+    for (mode = 0; mode < 2; ++mode) {
+        t->p[P_GLMODE] = (int16_t)mode;
+        for (dir = 0; dir < 2; ++dir) {
+            const uint32_t a = 1u << dir, b = 1u << (1u - dir);
+            const int32_t start = (53 + (int32_t)dir) * 16 * 65536;
+            const int32_t dest = (54 - (int32_t)dir) * 16 * 65536;
+            int32_t mid, prev;
+            uint32_t return_ticks;
+            fm1_in.notes = a;
+            keyboard_block();
+            blk();
+            age = v->age;
+            bad += !v->gate || g->pos != start;
+            fm1_in.notes = a | b;
+            keyboard_block();
+            bad += !v->gate || v->age != age || g->pos != start || g->remaining != base_ticks;
+            for (k = 0; k < base_ticks / 4u; ++k)
+                blk();
+            mid = g->pos;
+            bad += dir ? !(mid < start && mid > dest) : !(mid > start && mid < dest);
+            fm1_in.notes = a;                        /* release bend early, original note still held */
+            keyboard_block();
+            return_ticks = mode ? base_ticks :
+                (uint32_t)(((uint64_t)base_ticks * (uint32_t)abs(mid - start) + (8u << 16)) / (16u << 16));
+            if (!return_ticks) return_ticks = 1u;
+            bad += !v->gate || v->age != age || g->pos != mid || g->remaining != return_ticks;
+            prev = mid;
+            for (k = 0; k < return_ticks; ++k) {
+                blk();
+                bad += !v->gate || v->age != age;
+                bad += dir ? (g->pos < prev || g->pos > start) : (g->pos > prev || g->pos < start);
+                prev = g->pos;
+            }
+            bad += g->pos != start || g->remaining != 0;
+            fm1_in.notes = b;                        /* one scan releases a and presses b */
+            keyboard_block();
+            bad += !v->gate || v->age != age || g->pos != start || g->remaining != base_ticks ||
+                   t->mono_note != (uint8_t)(dest >> 20) || t->nmono != 1u;
+            for (k = 0; k < base_ticks / 4u; ++k)
+                blk();
+            mid = g->pos;
+            fm1_in.notes = a;                        /* swap back before landing */
+            keyboard_block();
+            bad += !v->gate || v->age != age || g->pos != mid || !g->remaining ||
+                   t->mono_note != (uint8_t)(start >> 20) || t->nmono != 1u;
+            fm1_in.notes = 0;
+            keyboard_block();
+            bad += v->gate || t->nmono || t->mono_note;
+            blk();
+        }
+    }
+    snprintf(msg, n, "panel LEG/LAST: both directions, TIME/RATE, release/reversal, same-scan swaps, %u failures", bad);
+    return !bad;
+}
+
 /* the VOICE engine's cap: 8 keys in POLY and in UNISON (alone: the budget does not limit it) */
 static int chk_voice_cap(char *msg, uint32_t n)
 {
@@ -1154,6 +1227,7 @@ int main(int argc, char **argv)
     add(J_CHECK, "voices: MONO keeps its note")->check = chk_keep_mono;
     add(J_CHECK, "voices: LEGATO keeps its note")->check = chk_keep_legato;
     add(J_CHECK, "sequencer: 10 s fractional glide in both directions")->check = chk_slow_seq_glide;
+    add(J_CHECK, "keyboard: bidirectional legato bend and release")->check = chk_live_bend;
     add(J_CHECK, "voices: UNISON keeps its note")->check = chk_keep_unison;
     add(J_CHECK, "voices: VOICE engine cap")->check = chk_voice_cap;
     add(J_CHECK, "routing: no hanging notes")->check = chk_hang;
