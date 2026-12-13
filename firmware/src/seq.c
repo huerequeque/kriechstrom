@@ -670,21 +670,64 @@ static __attribute__((noinline)) void cin_keep(track_t *t, uint32_t note, uint32
     cin_up[i] &= (uint8_t)~(1u << k);
 }
 
+static int midi_note_held(const track_t *t, uint32_t note);
+static int midi_local_held(const track_t *t, uint32_t note);
+
+/* Record a connected panel-note target using the existing NOTE/TIE/SLIDE
+ * representation. Only extend a hold the recorder actually owns, never
+ * infer a slide from a sequencer-owned voice or an unrelated older step.
+ * The final target wins if multiple changes quantise to the same step. */
+static __attribute__((noinline)) int rec_panel_bend(track_t *t, uint32_t note, uint32_t vel)
+{
+    uint32_t len, idx, dist, prev;
+    step_t *source;
+    if (!rec_on(t) || trk_vmode(t) != V_LEGATO || !t->p[P_GLIDE] ||
+        t->p[P_PRIO] || t->p[P_CHRD] || t->p[P_AMODE] || t->p[P_MUTE] ||
+        t->xf_on || t->eng_req != t->engine || t->seq_n ||
+        !t->v[0].gate || t->rh_n != 1u || t->rh_note[0] != t->mono_note ||
+        t->mono_note == note || midi_note_held(t, t->mono_note) ||
+        midi_note_held(t, note))
+        return 0;
+    len = t->p[P_SLEN] > 0 ? (uint32_t)t->p[P_SLEN] : 1u;
+    if (t->rh_start >= len)
+        return 0;
+    source = &t->step[t->rh_start];
+    if (source->time != ST_NOTE || source->n != 1u || source->note[0] != t->mono_note)
+        return 0;
+    idx = t->seq_idx % len;
+    if (t->seq_pos > step_samples(t, div_samples((uint32_t)t->p[P_SDIV]), t->seq_idx) / 2u)
+        idx = (idx + 1u) % len;
+    dist = (idx + len - t->rh_start) % len;
+    if (dist) {
+        if (dist > (uint32_t)t->rh_ties + 1u)
+            return 0;
+        prev = (idx + len - 1u) % len;
+        if (prev != t->rh_start && t->step[prev].time != ST_TIE)
+            return 0;
+        t->step[prev].flags |= SF_SLIDE;            /* outgoing step, not the destination */
+    }
+    if (t->rskip_idx == idx)
+        t->rskip_n = 0;                           /* one recorded target per mono step */
+    t->rh_n = 0;                                   /* only the sounding target owns the new hold */
+    rec_note(t, note, vel);
+    return 1;
+}
+
 static void input_on(track_t *t, uint32_t note, uint32_t vel)
 {
     last_note = (uint8_t)note;
     if (cin_left)
         cin_keep(t, note, vel);
-    if (rec_on(t) && !t->p[P_AMODE])               /* (ARP on: arp_tick records its notes) */
-        rec_note(t, note, vel);
+    if (rec_on(t) && !t->p[P_AMODE]) {             /* (ARP on: arp_tick records its notes) */
+        if (!(in_key && midi_local_held(t, t->mono_note) && rec_panel_bend(t, note, vel)))
+            rec_note(t, note, vel);
+    }
     if (t->p[P_AMODE])
         arp_add(t, note);
     else
         trk_note_on(t, note, vel);
 }
 
-static int midi_note_held(const track_t *t, uint32_t note);
-static int midi_local_held(const track_t *t, uint32_t note);
 static void input_off(track_t *t, uint32_t note)
 {
     if (midi_note_held(t, note))
@@ -784,6 +827,16 @@ static void key_off(uint32_t k, track_t *t)
         uint32_t x = kb_chord[k][i];
         if (midi_local_held(t, x))
             continue;
+        /* Key-up can change the sounding pitch without a new note-on.
+         * Record the LAST fallback before input_off removes the old note. */
+        if (rec_on(t) && t->mono_note == x && t->nmono > 1u &&
+            t->p[P_PRIO] == 0 && !midi_note_held(t, x)) {
+            uint32_t j = t->nmono - 1u, next = t->mono_stack[j];
+            if (next == x)
+                next = t->mono_stack[j - 1u];
+            if (midi_local_held(t, next))
+                rec_panel_bend(t, next, t->v[0].vel);
+        }
         input_off(t, x);
         midi_out_event(0x08u | (0x80u | mc) << 8 | x << 16);
     }
@@ -807,9 +860,34 @@ static __attribute__((noinline)) void kb_lat(uint32_t k)
 }
 #endif
 
+/* A panel scan gives a snapshot, not the order of simultaneous edges.
+ * In fingered portamento, interpret a one-key swap as connected in either
+ * direction. Only reorder a plain, sounding LEG/LAST note with glide enabled;
+ * leave chords, arp, layers, other tracks and poly/mono untouched.
+ * The rare edge path stays out of the interrupt's hot loop. */
+static __attribute__((noinline)) uint32_t kb_glide_defer(uint32_t cur, uint32_t ch)
+{
+    uint32_t up = ch & ~cur, down = ch & cur, k;
+    track_t *t = &trk[song.sel];
+    if (!up || (up & (up - 1u)) || !down || (down & (down - 1u)) || up > down)
+        return 27u;                                 /* only the release-first direction */
+    if (trk_vmode(t) != V_LEGATO || !t->p[P_GLIDE] || t->p[P_PRIO] ||
+        t->p[P_AMODE] || t->p[P_CHRD] || t->p[P_MUTE] ||
+        cin_left || t->nmono != 1u || !t->v[0].gate ||
+        (rec_on(t) && (t->seq_n || t->rh_n != 1u || t->rh_note[0] != t->mono_note)))
+        return 27u;
+    for (k = 0; k < 27u; ++k)
+        if (up & (1u << k))
+            break;
+    if (k == 27u || (kb_layer & up) || kb_trk[k] != song.sel ||
+        kb_chn[k] != 1u || kb_chord[k][0] != t->mono_note)
+        return 27u;
+    return k;
+}
+
 static void keyboard_block(void)
 {
-    uint32_t cur = fm1_in.notes, ch, k;
+    uint32_t cur = fm1_in.notes, ch, k, defer = 27u;
     uint32_t lay, fx, mute;
     ch = cur ^ kb_prev;                          /* keys also sound while entering steps */
     if (perf_remap)
@@ -826,6 +904,11 @@ static void keyboard_block(void)
     lay = (fm1_in.buttons & kb_mask) || kb_lock;  /* (#83: kb_lock, a layer locked open with no button held) */
     fx = (fm1_in.buttons & perf_mask) || (kb_lock & 2u);
     mute = song.grid == 2u ? ~0u : song.grid == 3u ? SONG_KEYS : 0u;   /* the keys that never sound here */
+    if (!lay && !song.grid && !kb_asleep && (ch & cur) && (ch & ~cur)) {
+        defer = kb_glide_defer(cur, ch);
+        if (defer < 27u)
+            ch &= ~(1u << defer);
+    }
     for (k = 0; k < 27u; k++) {
         if (!((ch >> k) & 1u))
             continue;
@@ -870,6 +953,8 @@ static void keyboard_block(void)
             key_off(k, &trk[kb_trk[k] % NTRK]);
         }
     }
+    if (defer < 27u)
+        key_off(defer, &trk[kb_trk[defer]]);
     kb_prev = cur;
 }
 

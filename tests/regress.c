@@ -854,6 +854,215 @@ static int chk_keep_mono(char *m, uint32_t n) { return chk_keep(m, n, V_MONO); }
 static int chk_keep_legato(char *m, uint32_t n) { return chk_keep(m, n, V_LEGATO); }
 static int chk_keep_unison(char *m, uint32_t n) { return chk_keep(m, n, V_UNISON); }
 
+/* Exercise the actual sequencer SLIDE path and shared audio renderer, not only
+ * the standalone fixed-point arithmetic. Dispatch held steps directly so the
+ * gate can remain open for the complete 10-second transition. */
+static int chk_slow_seq_glide(char *msg, uint32_t n)
+{
+    track_t *t = &trk[0];
+    voice_t *v = &t->v[0];
+    kr_glide_state_t *g = &kr_glide[0][0];
+    const uint8_t f = 53, fs = 54;                 /* F3, F#3 */
+    const int32_t low = 53 * 16 * 65536, high = 54 * 16 * 65536;
+    const uint32_t ticks = kr_glide_time_ticks(100000u, FS, CTL);
+    uint32_t age, k, dir, bad = 0;
+    host_tracks_init();
+    host_preset(t, 0, 0);                        /* ANALOG */
+    t->p[P_VOICE] = V_LEGATO;
+    t->p[P_GLIDE] = 127;                         /* displayed 10 s */
+    t->p[P_GLMODE] = 1;                          /* TIME */
+    t->p[P_AMODE] = t->p[P_PRIO] = t->p[P_QUANT] = 0;
+    t->p[P_SUS] = 127;
+    t->p[P_SLEN] = 4;
+    put_step(t, 0, 1, &f, ST_NOTE, SF_SLIDE);
+    put_step(t, 1, 1, &fs, ST_NOTE, SF_SLIDE);
+    put_step(t, 2, 1, &f, ST_NOTE, SF_SLIDE);
+    put_step(t, 3, 0, &f, ST_TIE, SF_SLIDE);
+    seq_step(t, &t->step[0], 0, FS, 0);
+    blk();
+    age = v->age;
+    bad += !(v->gate && g->pos == low);
+    for (dir = 0; dir < 2; ++dir) {
+        const int32_t target = dir ? low : high, start = dir ? high : low;
+        int32_t prev = start;
+        seq_step(t, &t->step[dir + 1], dir + 1, FS, 0);
+        bad += !(v->gate && v->age == age && g->pos == start &&
+                 g->remaining == ticks);
+        for (k = 0; k < ticks; ++k) {
+            blk();
+            bad += !v->gate || v->age != age;
+            bad += dir ? (g->pos > prev || g->pos < target)
+                       : (g->pos < prev || g->pos > target);
+            if (k + 1 < ticks) bad += g->pos == target;
+            if (k == 0 && !dir) {
+                vmod_t m = {0};
+                m.pitch16 = v->pitch_cur;
+                m.inc = pitch_inc(m.pitch16);
+                uint32_t before = m.inc;
+                glide_fine_inc(&m, g);
+                bad += m.inc <= before || m.inc >= pitch_inc(m.pitch16 + 1);
+            }
+            if (k + 1 == ticks / 2)
+                bad += abs(g->pos - (low + high) / 2) > 256;
+            prev = g->pos;
+        }
+        bad += g->remaining != 0 || g->pos != target;
+    }
+    seq_release(t);
+    snprintf(msg, n, "F3 <-> F#3: %.3f s each, legato, fractional phase increment, %u failures",
+             (double)ticks * CTL / FS, bad);
+    return !bad;
+}
+
+/* Live panel edges, not synthetic MIDI events: hold, bend, reverse on key-up,
+ * then swap keys within one scan in each direction. Test the original RATE
+ * and TIME laws without adding a control or changing saved state. */
+static int chk_live_bend(char *msg, uint32_t n)
+{
+    track_t *t = &trk[0];
+    voice_t *v = &t->v[0];
+    kr_glide_state_t *g = &kr_glide[0][0];
+    const uint32_t base_ticks = kr_glide_time_ticks(100000u, FS, CTL);
+    uint32_t bad = 0, mode, dir, k, age;
+    host_tracks_init();
+    host_preset(t, 0, 0);
+    t->p[P_VOICE] = V_LEGATO;
+    t->p[P_GLIDE] = 127;
+    t->p[P_AMODE] = t->p[P_PRIO] = t->p[P_QUANT] = t->p[P_CHRD] = t->p[P_TRANS] = 0;
+    t->p[P_SUS] = 127;
+    song.sel = song.grid = 0;
+    song.octave = 0;
+    for (mode = 0; mode < 2; ++mode) {
+        t->p[P_GLMODE] = (int16_t)mode;
+        for (dir = 0; dir < 2; ++dir) {
+            const uint32_t a = 1u << dir, b = 1u << (1u - dir);
+            const int32_t start = (53 + (int32_t)dir) * 16 * 65536;
+            const int32_t dest = (54 - (int32_t)dir) * 16 * 65536;
+            int32_t mid, prev;
+            uint32_t return_ticks;
+            fm1_in.notes = a;
+            keyboard_block();
+            blk();
+            age = v->age;
+            bad += !v->gate || g->pos != start;
+            fm1_in.notes = a | b;
+            keyboard_block();
+            bad += !v->gate || v->age != age || g->pos != start || g->remaining != base_ticks;
+            for (k = 0; k < base_ticks / 4u; ++k)
+                blk();
+            mid = g->pos;
+            bad += dir ? !(mid < start && mid > dest) : !(mid > start && mid < dest);
+            fm1_in.notes = a;                        /* release bend early, original note still held */
+            keyboard_block();
+            return_ticks = mode ? base_ticks :
+                (uint32_t)(((uint64_t)base_ticks * (uint32_t)abs(mid - start) + (8u << 16)) / (16u << 16));
+            if (!return_ticks) return_ticks = 1u;
+            bad += !v->gate || v->age != age || g->pos != mid || g->remaining != return_ticks;
+            prev = mid;
+            for (k = 0; k < return_ticks; ++k) {
+                blk();
+                bad += !v->gate || v->age != age;
+                bad += dir ? (g->pos < prev || g->pos > start) : (g->pos > prev || g->pos < start);
+                prev = g->pos;
+            }
+            bad += g->pos != start || g->remaining != 0;
+            fm1_in.notes = b;                        /* one scan releases a and presses b */
+            keyboard_block();
+            bad += !v->gate || v->age != age || g->pos != start || g->remaining != base_ticks ||
+                   t->mono_note != (uint8_t)(dest >> 20) || t->nmono != 1u;
+            for (k = 0; k < base_ticks / 4u; ++k)
+                blk();
+            mid = g->pos;
+            fm1_in.notes = a;                        /* swap back before landing */
+            keyboard_block();
+            bad += !v->gate || v->age != age || g->pos != mid || !g->remaining ||
+                   t->mono_note != (uint8_t)(start >> 20) || t->nmono != 1u;
+            fm1_in.notes = 0;
+            keyboard_block();
+            bad += v->gate || t->nmono || t->mono_note;
+            blk();
+        }
+    }
+    snprintf(msg, n, "panel LEG/LAST: both directions, TIME/RATE, release/reversal, same-scan swaps, %u failures", bad);
+    return !bad;
+}
+
+/* Record real panel gestures through the transport, then replay the stored
+ * pattern through the sequencer. Verify outgoing SLIDE on a TIE, fallback
+ * notes, note-off, and continuous pitch/voice identity in either direction. */
+static int chk_record_bend(char *msg, uint32_t n)
+{
+    track_t *t = &trk[0];
+    voice_t *v = &t->v[0];
+    kr_glide_state_t *g = &kr_glide[0][0];
+    uint32_t dir, bad = 0;
+    host_tracks_init();
+    host_preset(t, 0, 0);
+    song.g[G_BPM] = 120;
+    t->p[P_VOICE] = V_LEGATO;
+    t->p[P_GLIDE] = 127;
+    t->p[P_GLMODE] = 0;                            /* RATE, deliberately slow */
+    t->p[P_AMODE] = t->p[P_PRIO] = t->p[P_QUANT] = t->p[P_CHRD] = t->p[P_TRANS] = 0;
+    t->p[P_SUS] = 127;
+    t->p[P_SLEN] = 16;
+    t->p[P_SDIV] = 2;
+    t->p[P_SQNT] = 1;
+    song.sel = song.grid = 0;
+    song.octave = 0;
+    song.rec = 1;
+    transport_req = 1;
+    for (dir = 0; dir < 2; ++dir) {
+        uint32_t i = 1u + 8u * dir, a = 1u << dir, b = 1u << (1u - dir);
+        uint32_t from = 53u + dir, to = 54u - dir, age;
+        rec_run_to(t, i, 10);
+        fm1_in.notes = a;
+        blk();
+        age = v->age;
+        rec_run_to(t, i + 2u, 10);
+        fm1_in.notes = a | b;
+        blk();
+        bad += !v->gate || v->age != age || v->note != to;
+        rec_run_to(t, i + 4u, 10);
+        fm1_in.notes = a;                         /* no note-on, yet must write from */
+        blk();
+        bad += !v->gate || v->age != age || v->note != from;
+        rec_run_to(t, i + 5u, 80);
+        fm1_in.notes = 0;
+        blk();
+        bad += v->gate || t->rh_n;
+        bad += !rec_step_is(t, i, ST_NOTE, 1, from);
+        bad += !rec_step_is(t, i + 1u, ST_TIE, 0, 0) || !(t->step[i + 1u].flags & SF_SLIDE);
+        bad += !rec_step_is(t, i + 2u, ST_NOTE, 1, to);
+        bad += !rec_step_is(t, i + 3u, ST_TIE, 0, 0) || !(t->step[i + 3u].flags & SF_SLIDE);
+        bad += !rec_step_is(t, i + 4u, ST_NOTE, 1, from);
+        bad += !rec_step_is(t, i + 5u, ST_TIE, 0, 0) || (t->step[i + 5u].flags & SF_SLIDE);
+        bad += !rec_step_is(t, i + 6u, ST_REST, 0, 0);
+    }
+    seq_stop();
+    song.rec = 0;
+    transport_req = 1;
+    for (dir = 0; dir < 2; ++dir) {
+        uint32_t i = 1u + 8u * dir, from = 53u + dir, to = 54u - dir, age;
+        int32_t start = (int32_t)from * 16 * 65536, dest = (int32_t)to * 16 * 65536, mid;
+        rec_run_to(t, i, 10);
+        age = v->age;
+        bad += !v->gate || v->note != from || g->pos != start;
+        rec_run_to(t, i + 3u, 10);
+        mid = g->pos;
+        bad += !v->gate || v->age != age || v->note != to;
+        bad += dir ? !(mid < start && mid > dest) : !(mid > start && mid < dest);
+        rec_run_to(t, i + 4u, 20);
+        bad += !v->gate || v->age != age || v->note != from || !g->remaining;
+        rec_run_to(t, i + 5u, 20);
+        bad += !v->gate || v->age != age || v->note != from;
+        rec_run_to(t, i + 6u, 10);
+        bad += v->gate;
+    }
+    seq_stop();
+    snprintf(msg, n, "record and replay F3/F#3 bends and key-up returns, both directions: %u failures", bad);
+    return !bad;
+}
+
 /* the VOICE engine's cap: 8 keys in POLY and in UNISON (alone: the budget does not limit it) */
 static int chk_voice_cap(char *msg, uint32_t n)
 {
@@ -1093,6 +1302,9 @@ int main(int argc, char **argv)
     add(J_CHECK, "voices: a stolen voice fades")->check = chk_steal_fade;
     add(J_CHECK, "voices: MONO keeps its note")->check = chk_keep_mono;
     add(J_CHECK, "voices: LEGATO keeps its note")->check = chk_keep_legato;
+    add(J_CHECK, "sequencer: 10 s fractional glide in both directions")->check = chk_slow_seq_glide;
+    add(J_CHECK, "keyboard: bidirectional legato bend and release")->check = chk_live_bend;
+    add(J_CHECK, "recording: bidirectional panel bends and playback")->check = chk_record_bend;
     add(J_CHECK, "voices: UNISON keeps its note")->check = chk_keep_unison;
     add(J_CHECK, "voices: VOICE engine cap")->check = chk_voice_cap;
     add(J_CHECK, "routing: no hanging notes")->check = chk_hang;
